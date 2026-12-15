@@ -1,5 +1,11 @@
 import { db, createId } from './database';
-import type { Gender, Person, Union, UnionType } from '../types/family';
+import { clearThumbCache, evictThumbUrl, generateThumbnailBlob } from './mediaCache';
+import {
+  SECURITY_LIMITS,
+  sanitizeFileName,
+  sanitizeMimeType,
+} from '../engine/security';
+import type { Gender, MediaItem, MediaKind, Person, Union, UnionType } from '../types/family';
 
 export type RelationKind = 'parent' | 'spouse' | 'child' | 'sibling';
 
@@ -38,7 +44,7 @@ function buildPersonRecord(draft: NewPersonDraft): Person {
     birthDate: draft.birthYear ? { qualifier: 'exact', year: draft.birthYear } : undefined,
     birthPlace: (draft.birthPlace ?? '').trim(),
     deathPlace: '',
-    note: (draft.note ?? '').trim(),
+    note: (draft.note ?? '').trim().slice(0, SECURITY_LIMITS.MAX_NOTE_LEN),
     biography: '',
     createdAt: now,
     updatedAt: now,
@@ -50,9 +56,82 @@ function uniqueIds(ids: string[]): string[] {
 }
 
 /**
+ * Safely stores a media file:
+ * - Enforces file size cap
+ * - Sanitizes MIME type & filename (blocks active HTML/SVG/JS execution)
+ * - Generates a compact 144px JPEG thumbnail for photos
+ * - Splits lightweight metadata (`media`) from binary blob (`mediaBlobs`)
+ */
+export async function saveMediaFile(params: {
+  personIds: string[];
+  kind: MediaKind;
+  blob: Blob;
+  fileName: string;
+  title?: string;
+  category?: string;
+  transcription?: string;
+  mimeType?: string;
+}): Promise<MediaItem> {
+  if (params.blob.size > SECURITY_LIMITS.MAX_SINGLE_FILE_BYTES) {
+    throw new Error(
+      `Файл «${params.fileName}» превышает допустимый размер (${Math.round(
+        SECURITY_LIMITS.MAX_SINGLE_FILE_BYTES / (1024 * 1024)
+      )} МБ).`
+    );
+  }
+
+  const id = createId('m');
+  const safeName = sanitizeFileName(params.fileName, 'file');
+  const safeMime = sanitizeMimeType(params.mimeType || params.blob.type, params.kind);
+  const safeBlob =
+    params.blob.type === safeMime
+      ? params.blob
+      : new Blob([params.blob], { type: safeMime });
+
+  const thumbBlob =
+    params.kind === 'photo' || safeMime.startsWith('image/')
+      ? await generateThumbnailBlob(safeBlob, 144)
+      : undefined;
+
+  const item: MediaItem = {
+    id,
+    personIds: uniqueIds(params.personIds),
+    kind: params.kind,
+    title: (params.title ?? safeName.replace(/\.[^.]+$/, '')).trim().slice(0, 200) || 'Файл',
+    category: params.category?.trim().slice(0, 120) || undefined,
+    mimeType: safeMime,
+    fileName: safeName,
+    size: safeBlob.size,
+    hasThumb: Boolean(thumbBlob),
+    transcription: (params.transcription ?? '').slice(0, SECURITY_LIMITS.MAX_TRANSCRIPTION_LEN),
+    createdAt: Date.now(),
+  };
+
+  await db.transaction('rw', db.media, db.mediaBlobs, async () => {
+    await db.media.add(item);
+    await db.mediaBlobs.add({ id, blob: safeBlob, thumbBlob });
+  });
+
+  return item;
+}
+
+export async function deleteMediaItem(mediaId: string): Promise<void> {
+  evictThumbUrl(mediaId);
+  await db.transaction('rw', db.media, db.mediaBlobs, db.people, async () => {
+    await db.media.delete(mediaId);
+    await db.mediaBlobs.delete(mediaId);
+    const affectedPeople = await db.people
+      .filter((p) => p.avatarMediaId === mediaId)
+      .toArray();
+    const now = Date.now();
+    for (const p of affectedPeople) {
+      await db.people.update(p.id, { avatarMediaId: undefined, updatedAt: now });
+    }
+  });
+}
+
+/**
  * Adds a brand-new person linked to targetPersonId.
- * Smartly handles shared parents across siblings, single-parent union merging,
- * multiple spouses/wives, and separate marriages.
  */
 export async function addNewRelative(
   targetPersonId: string,
@@ -82,7 +161,6 @@ export async function addNewRelative(
         }
       }
 
-      // Auto-merge into a single-parent union if user didn't explicitly ask for a separate one
       const union: Union = {
         id: createId('u'),
         partnerIds: [targetPersonId, newPerson.id],
@@ -127,7 +205,6 @@ export async function addNewRelative(
       const childSet = uniqueIds([targetPersonId, ...(options?.sharedSiblingIds ?? [])]);
       const parentUnions = await db.unions.where('childIds').equals(targetPersonId).toArray();
 
-      // 1. Explicit target union chosen (e.g. joining existing single parent [Адриан] -> [Кристиан, Вова])
       if (options?.parentUnionId && options.parentUnionId !== 'new') {
         const u = await db.unions.get(options.parentUnionId);
         if (u) {
@@ -141,7 +218,6 @@ export async function addNewRelative(
         }
       }
 
-      // 2. Default smart behavior if no explicit 'new' was forced: join any 1-partner parent union
       if (options?.parentUnionId !== 'new') {
         const singleParentUnion = parentUnions.find((u) => u.partnerIds.length === 1);
         if (singleParentUnion) {
@@ -155,7 +231,6 @@ export async function addNewRelative(
         }
       }
 
-      // 3. Otherwise create a new parent union including target AND all selected siblings!
       await db.unions.add({
         id: createId('u'),
         partnerIds: [newPerson.id],
@@ -185,7 +260,7 @@ export async function addNewRelative(
           isLiving: false,
           birthPlace: '',
           deathPlace: '',
-          note: 'Автоматически создан для связи братьев/сестёр (можно переименовать)',
+          note: 'Создан для связи братьев/сестёр (можно переименовать)',
           biography: '',
           createdAt: now,
           updatedAt: now,
@@ -208,12 +283,6 @@ export async function addNewRelative(
   return newPerson;
 }
 
-/**
- * Links two ALREADY-EXISTING people in the tree:
- * - As spouses (including merging into a single-parent union with children!)
- * - As parent (including sharing across selected siblings!)
- * - As child of a person or specific union
- */
 export async function linkExistingPeople(
   sourceId: string,
   targetExistingId: string,
@@ -265,7 +334,7 @@ export async function linkExistingPeople(
     } else if (relation === 'child') {
       if (options?.unionId) {
         const u = await db.unions.get(options.unionId);
-        if (u && !u.childIds.includes(targetExistingId)) {
+        if (u && !u.childIds.includes(targetExistingId) && !u.partnerIds.includes(targetExistingId)) {
           await db.unions.update(u.id, {
             childIds: [...u.childIds, targetExistingId],
             updatedAt: now,
@@ -276,7 +345,7 @@ export async function linkExistingPeople(
       const partnerUnions = await db.unions.where('partnerIds').equals(sourceId).toArray();
       if (partnerUnions.length > 0) {
         const u = partnerUnions[0];
-        if (!u.childIds.includes(targetExistingId)) {
+        if (!u.childIds.includes(targetExistingId) && !u.partnerIds.includes(targetExistingId)) {
           await db.unions.update(u.id, {
             childIds: [...u.childIds, targetExistingId],
             updatedAt: now,
@@ -295,7 +364,9 @@ export async function linkExistingPeople(
         });
       }
     } else if (relation === 'parent') {
-      const childSet = uniqueIds([sourceId, ...(options?.sharedSiblingIds ?? [])]);
+      const childSet = uniqueIds([sourceId, ...(options?.sharedSiblingIds ?? [])]).filter(
+        (cid) => cid !== targetExistingId
+      );
       const childUnions = await db.unions.where('childIds').equals(sourceId).toArray();
 
       if (options?.parentUnionId && options.parentUnionId !== 'new') {
@@ -314,9 +385,11 @@ export async function linkExistingPeople(
       if (options?.parentUnionId !== 'new') {
         const singleParentUnion = childUnions.find((u) => u.partnerIds.length === 1);
         if (singleParentUnion) {
-          // If the two parents ALSO have an empty childless marriage union, merge and remove the empty duplicate!
           const existingParentId = singleParentUnion.partnerIds[0];
-          const allTargetUnions = await db.unions.where('partnerIds').equals(targetExistingId).toArray();
+          const allTargetUnions = await db.unions
+            .where('partnerIds')
+            .equals(targetExistingId)
+            .toArray();
           const emptyPairUnion = allTargetUnions.find(
             (u) =>
               u.id !== singleParentUnion.id &&
@@ -327,7 +400,9 @@ export async function linkExistingPeople(
           await db.unions.update(singleParentUnion.id, {
             partnerIds: uniqueIds([...singleParentUnion.partnerIds, targetExistingId]),
             childIds: uniqueIds([...singleParentUnion.childIds, ...childSet]),
-            type: emptyPairUnion?.type ?? (singleParentUnion.type === 'other' ? 'marriage' : singleParentUnion.type),
+            type:
+              emptyPairUnion?.type ??
+              (singleParentUnion.type === 'other' ? 'marriage' : singleParentUnion.type),
             updatedAt: now,
           });
           if (emptyPairUnion) {
@@ -337,7 +412,6 @@ export async function linkExistingPeople(
         }
       }
 
-      // Check if targetExistingId already has a union with one of sourceId's parents
       const existingParents = new Set(childUnions.flatMap((u) => u.partnerIds));
       const candidateUnions = await db.unions.where('partnerIds').equals(targetExistingId).toArray();
       const matchingPair = candidateUnions.find((u) =>
@@ -365,7 +439,6 @@ export async function linkExistingPeople(
   });
 }
 
-/** Attaches an existing person as a child of a specific union */
 export async function attachChildToUnion(unionId: string, childId: string): Promise<void> {
   const u = await db.unions.get(unionId);
   if (!u || u.partnerIds.includes(childId) || u.childIds.includes(childId)) return;
@@ -375,7 +448,6 @@ export async function attachChildToUnion(unionId: string, childId: string): Prom
   });
 }
 
-/** Detaches a child from a specific union (cleans up empty single-parent unions) */
 export async function detachChildFromUnion(unionId: string, childId: string): Promise<void> {
   const u = await db.unions.get(unionId);
   if (!u) return;
@@ -390,7 +462,6 @@ export async function detachChildFromUnion(unionId: string, childId: string): Pr
   }
 }
 
-/** Removes a partner from a union (or deletes the union if empty) */
 export async function removePartnerFromUnion(unionId: string, partnerId: string): Promise<void> {
   const u = await db.unions.get(unionId);
   if (!u) return;
@@ -406,44 +477,55 @@ export async function removePartnerFromUnion(unionId: string, partnerId: string)
 }
 
 export async function deletePersonAndCleanUnions(personId: string): Promise<void> {
-  await db.transaction('rw', db.people, db.unions, db.events, db.media, async () => {
-    await db.people.delete(personId);
+  const deletedMediaIds: string[] = [];
+  await db.transaction(
+    'rw',
+    [db.people, db.unions, db.events, db.media, db.mediaBlobs],
+    async () => {
+      await db.people.delete(personId);
 
-    const allUnions = await db.unions.toArray();
-    for (const u of allUnions) {
-      const nextPartners = u.partnerIds.filter((id) => id !== personId);
-      const nextChildren = u.childIds.filter((id) => id !== personId);
-      if (nextPartners.length === 0 || (nextPartners.length === 1 && nextChildren.length === 0)) {
-        await db.unions.delete(u.id);
-      } else if (
-        nextPartners.length !== u.partnerIds.length ||
-        nextChildren.length !== u.childIds.length
-      ) {
-        await db.unions.update(u.id, {
-          partnerIds: nextPartners,
-          childIds: nextChildren,
-          updatedAt: Date.now(),
-        });
+      const allUnions = await db.unions.toArray();
+      for (const u of allUnions) {
+        const nextPartners = u.partnerIds.filter((id) => id !== personId);
+        const nextChildren = u.childIds.filter((id) => id !== personId);
+        if (nextPartners.length === 0 || (nextPartners.length === 1 && nextChildren.length === 0)) {
+          await db.unions.delete(u.id);
+        } else if (
+          nextPartners.length !== u.partnerIds.length ||
+          nextChildren.length !== u.childIds.length
+        ) {
+          await db.unions.update(u.id, {
+            partnerIds: nextPartners,
+            childIds: nextChildren,
+            updatedAt: Date.now(),
+          });
+        }
+      }
+
+      await db.events.where('personId').equals(personId).delete();
+
+      const taggedMedia = await db.media.where('personIds').equals(personId).toArray();
+      for (const m of taggedMedia) {
+        const nextIds = m.personIds.filter((id) => id !== personId);
+        if (nextIds.length === 0) {
+          await db.media.delete(m.id);
+          await db.mediaBlobs.delete(m.id);
+          deletedMediaIds.push(m.id);
+        } else {
+          await db.media.update(m.id, { personIds: nextIds });
+        }
       }
     }
-
-    await db.events.where('personId').equals(personId).delete();
-
-    const taggedMedia = await db.media.where('personIds').equals(personId).toArray();
-    for (const m of taggedMedia) {
-      const nextIds = m.personIds.filter((id) => id !== personId);
-      if (nextIds.length === 0) {
-        await db.media.delete(m.id);
-      } else {
-        await db.media.update(m.id, { personIds: nextIds });
-      }
-    }
-  });
+  );
+  for (const mid of deletedMediaIds) {
+    evictThumbUrl(mid);
+  }
 }
 
 export async function setFocalPerson(personId: string): Promise<void> {
   const now = Date.now();
   await db.transaction('rw', db.people, db.meta, async () => {
+    const existingMeta = await db.meta.get('main');
     const all = await db.people.toArray();
     for (const p of all) {
       if (p.isRoot && p.id !== personId) {
@@ -453,7 +535,7 @@ export async function setFocalPerson(personId: string): Promise<void> {
     await db.people.update(personId, { isRoot: true, updatedAt: now });
     await db.meta.put({
       id: 'main',
-      title: 'Семейное древо',
+      title: existingMeta?.title || 'Семейное древо',
       focalPersonId: personId,
       updatedAt: now,
     });
@@ -461,6 +543,7 @@ export async function setFocalPerson(personId: string): Promise<void> {
 }
 
 export async function loadDemoFamily(): Promise<string> {
+  clearThumbCache();
   const now = Date.now();
   const mk = (
     id: string,
@@ -473,7 +556,8 @@ export async function loadDemoFamily(): Promise<string> {
     birthPlace: string,
     note = '',
     birthLastName = '',
-    isRoot = false
+    isRoot = false,
+    biography = ''
   ): Person => ({
     id,
     lastName,
@@ -487,21 +571,34 @@ export async function loadDemoFamily(): Promise<string> {
     birthPlace,
     deathPlace: '',
     note,
-    biography: '',
+    biography,
     isRoot,
     createdAt: now,
     updatedAt: now,
   });
 
   const people: Person[] = [
-    mk('p_gf', 'Соколов', 'Александр', 'Петрович', 'M', 1948, true, 'Воронеж', 'Родной дедушка'),
-    mk('p_gm1', 'Соколова', 'Мария', 'Ивановна', 'F', 1950, false, 'Курск', 'Первая супруга', 'Морозова'),
-    mk('p_gm2', 'Соколова', 'Елена', 'Сергеевна', 'F', 1955, true, 'Воронеж', 'Вторая супруга', 'Орлова'),
-    mk('p_dad', 'Соколов', 'Дмитрий', 'Александрович', 'M', 1974, true, 'Воронеж', 'Отец'),
-    mk('p_mom', 'Соколова', 'Ольга', 'Викторовна', 'F', 1976, true, 'Самара', 'Мать', 'Волкова'),
+    mk(
+      'p_gf',
+      'Соколов',
+      'Александр',
+      'Петрович',
+      'M',
+      1948,
+      true,
+      'Воронеж',
+      'Инженер-конструктор, родной дедушка',
+      '',
+      false,
+      'Работал на Воронежском авиационном заводе более 35 лет. Увлекался столярным делом и фотографией.'
+    ),
+    mk('p_gm1', 'Соколова', 'Мария', 'Ивановна', 'F', 1950, false, 'Курск', 'Учительница литературы', 'Морозова'),
+    mk('p_gm2', 'Соколова', 'Елена', 'Сергеевна', 'F', 1955, true, 'Воронеж', 'Вторая супруга, врач-терапевт', 'Орлова'),
+    mk('p_dad', 'Соколов', 'Дмитрий', 'Александрович', 'M', 1974, true, 'Воронеж', 'Архитектор, отец'),
+    mk('p_mom', 'Соколова', 'Ольга', 'Викторовна', 'F', 1976, true, 'Самара', 'Редактор, мать', 'Волкова'),
     mk('p_uncle', 'Соколов', 'Игорь', 'Александрович', 'M', 1982, true, 'Воронеж', 'Дядя (от второго брака)'),
-    mk('p_me', 'Соколов', 'Алексей', 'Дмитриевич', 'M', 2002, true, 'Москва', 'Главная персона', '', true),
-    mk('p_sis', 'Соколова', 'Анна', 'Дмитриевна', 'F', 2005, true, 'Москва', 'Сестра'),
+    mk('p_me', 'Соколов', 'Алексей', 'Дмитриевич', 'M', 2002, true, 'Москва', 'Хранитель семейного архива', '', true),
+    mk('p_sis', 'Соколова', 'Анна', 'Дмитриевна', 'F', 2005, true, 'Москва', 'Студентка-историк, сестра'),
   ];
 
   const unions: Union[] = [
@@ -540,20 +637,49 @@ export async function loadDemoFamily(): Promise<string> {
     },
   ];
 
-  await db.transaction('rw', db.people, db.unions, db.events, db.media, db.meta, async () => {
-    await db.people.clear();
-    await db.unions.clear();
-    await db.events.clear();
-    await db.media.clear();
-    await db.people.bulkAdd(people);
-    await db.unions.bulkAdd(unions);
-    await db.meta.put({
-      id: 'main',
-      title: 'Древо семьи Соколовых',
-      focalPersonId: 'p_me',
-      updatedAt: now,
-    });
-  });
+  await db.transaction(
+    'rw',
+    [db.people, db.unions, db.events, db.media, db.mediaBlobs, db.meta],
+    async () => {
+      await db.people.clear();
+      await db.unions.clear();
+      await db.events.clear();
+      await db.media.clear();
+      await db.mediaBlobs.clear();
+      await db.people.bulkAdd(people);
+      await db.unions.bulkAdd(unions);
+      await db.events.bulkAdd([
+        {
+          id: 'ev_demo_1',
+          personId: 'p_gf',
+          category: 'work',
+          title: 'Начало работы на авиационном заводе',
+          date: { qualifier: 'exact', year: 1971 },
+          place: 'Воронеж',
+          description: 'Пришёл молодым инженером-конструктором сразу после окончания политехнического института.',
+          mediaIds: [],
+          createdAt: now,
+        },
+        {
+          id: 'ev_demo_2',
+          personId: 'p_dad',
+          category: 'relocation',
+          title: 'Переезд семьи в Москву',
+          date: { qualifier: 'exact', year: 1999 },
+          place: 'Москва',
+          description: 'Переезд после приглашения в проектную мастерскую.',
+          mediaIds: [],
+          createdAt: now,
+        },
+      ]);
+      await db.meta.put({
+        id: 'main',
+        title: 'Древо семьи Соколовых',
+        focalPersonId: 'p_me',
+        updatedAt: now,
+      });
+    }
+  );
 
   return 'p_me';
 }

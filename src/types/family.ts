@@ -76,6 +76,11 @@ export interface LifeEvent {
 
 export type MediaKind = 'photo' | 'audio' | 'document';
 
+/**
+ * Lightweight media metadata kept in memory & IndexedDB `media` table.
+ * Actual binary payload lives in IndexedDB `mediaBlobs` table and is loaded on demand
+ * so JS heap RAM stays tiny even with hundreds of megabytes of photos/audio/scans.
+ */
 export interface MediaItem {
   id: string;
   personIds: string[];       // Can be tagged to multiple people (e.g. group photo)
@@ -85,10 +90,17 @@ export interface MediaItem {
   mimeType: string;
   fileName: string;
   size: number;
-  blob: Blob;                // Stored locally in IndexedDB
+  hasThumb?: boolean;        // True if a lightweight 128px thumbnail exists in mediaBlobs
   transcription?: string;    // Searchable text transcription for scans or voice memos
   dateTaken?: FuzzyDate;
   createdAt: number;
+}
+
+/** Separate IndexedDB table for binary payloads and tiny avatar thumbnails */
+export interface MediaBlobRecord {
+  id: string;
+  blob: Blob;
+  thumbBlob?: Blob;
 }
 
 export interface TreeMeta {
@@ -121,5 +133,5 @@ export interface ExportedTreePayload {
   people: Person[];
   unions: Union[];
   events: LifeEvent[];
-  mediaManifest: Array<Omit<MediaItem, 'blob'> & { archivePath?: string }>;
+  mediaManifest: Array<MediaItem & { archivePath?: string }>;
 }

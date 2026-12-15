@@ -1,9 +1,23 @@
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
 import { db, createId } from '../db/database';
+import { clearThumbCache, generateThumbnailBlob } from '../db/mediaCache';
+import {
+  SECURITY_LIMITS,
+  escapeHtml,
+  escapeJsonForScriptTag,
+  isSafeArchivePath,
+  isSafeJpegDataUrl,
+  isSafePreviewImageMime,
+  sanitizeCsvCell,
+  sanitizeFileName,
+  sanitizeMimeType,
+  validateImportedPayload,
+} from '../engine/security';
 import type {
   ExportedTreePayload,
   Gender,
   LifeEvent,
+  MediaBlobRecord,
   MediaItem,
   Person,
   TreeMeta,
@@ -27,7 +41,7 @@ export function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename;
+  a.download = sanitizeFileName(filename, 'drevo-export');
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -38,11 +52,7 @@ function dateStamp(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function safeFileName(name: string): string {
-  return name.replace(/[^a-zA-Z0-9а-яА-ЯёЁ._-]/g, '_');
-}
-
-async function readAllState(): Promise<{
+async function readMetadataState(): Promise<{
   meta: TreeMeta;
   people: Person[];
   unions: Union[];
@@ -67,7 +77,7 @@ async function readAllState(): Promise<{
 
 /** 1. Export Structure-Only JSON (lightweight, zero media blobs) */
 export async function exportStructureJson(): Promise<void> {
-  const { meta, people, unions, events } = await readAllState();
+  const { meta, people, unions, events } = await readMetadataState();
   const payload: ExportedTreePayload = {
     schemaVersion: 1,
     exportedAt: new Date().toISOString(),
@@ -84,12 +94,12 @@ export async function exportStructureJson(): Promise<void> {
   triggerDownload(blob, `drevo-structure-${dateStamp()}.json`);
 }
 
-/** 2. Export Full Family Archive ZIP (tree.json + photos/ + audio/ + documents/) */
+/** 2. Export Full Family Archive ZIP (streams each blob on demand from mediaBlobs) */
 export async function exportFullArchiveZip(
   onProgress?: (msg: string) => void
 ): Promise<void> {
   onProgress?.('Чтение локальной базы IndexedDB...');
-  const { meta, people, unions, events, media } = await readAllState();
+  const { meta, people, unions, events, media } = await readMetadataState();
 
   const files: Record<string, Uint8Array> = {};
   const manifest: ExportedTreePayload['mediaManifest'] = [];
@@ -97,14 +107,15 @@ export async function exportFullArchiveZip(
   for (let i = 0; i < media.length; i++) {
     const item = media[i];
     onProgress?.(`Упаковка файла ${i + 1} из ${media.length}: ${item.fileName}`);
+    const blobRec = await db.mediaBlobs.get(item.id);
+    if (!blobRec?.blob) continue;
+
     const folder =
       item.kind === 'photo' ? 'photos' : item.kind === 'audio' ? 'audio' : 'documents';
-    const archivePath = `${folder}/${item.id}_${safeFileName(item.fileName)}`;
-    const buf = new Uint8Array(await item.blob.arrayBuffer());
+    const archivePath = `${folder}/${item.id}_${sanitizeFileName(item.fileName, 'file')}`;
+    const buf = new Uint8Array(await blobRec.blob.arrayBuffer());
     files[archivePath] = buf;
-
-    const { blob: _ignored, ...rest } = item;
-    manifest.push({ ...rest, archivePath });
+    manifest.push({ ...item, archivePath });
   }
 
   const payload: ExportedTreePayload = {
@@ -123,7 +134,7 @@ export async function exportFullArchiveZip(
     [
       'ДРЕВО АРХИВ — Полный локальный семейный архив',
       `Дата создания: ${new Date().toLocaleString('ru-RU')}`,
-      `Персон: ${people.length}, Союзов: ${unions.length}, Медиафайлов: ${media.length}`,
+      `Персон: ${people.length}, Союзов: ${unions.length}, Медиафайлов: ${manifest.length}`,
       '',
       'Структура:',
       '  tree.json    — граф древа, биографии, события и расшифровки',
@@ -131,12 +142,11 @@ export async function exportFullArchiveZip(
       '  audio/       — голосовые записи родственников',
       '  documents/   — сканы, призывные листы, свидетельства, текстовые документы',
       '',
-      'Для восстановления загрузите этот .zip файл в разделе «Экспорт и печать -> Данные».',
+      'Для восстановления загрузите этот .zip файл в разделе «Экспорт и архив -> Данные».',
     ].join('\n')
   );
 
   onProgress?.('Сжатие архива ZIP...');
-  // Store media with level 0 (already compressed formats like jpg/mp3/pdf/webm) and compress JSON
   const zipped = zipSync(files, { level: 1 });
   triggerDownload(
     bytesToBlob(zipped, 'application/zip'),
@@ -145,7 +155,7 @@ export async function exportFullArchiveZip(
   onProgress?.('');
 }
 
-/** 3. Import JSON, Full Archive ZIP, or GEDCOM (.ged) */
+/** 3. Hardened Import for JSON, Full Archive ZIP (with zip-bomb & path guards), or GEDCOM (.ged) */
 export async function importArchiveFile(
   file: File,
   onProgress?: (msg: string) => void
@@ -153,49 +163,101 @@ export async function importArchiveFile(
   const name = file.name.toLowerCase();
 
   if (name.endsWith('.ged')) {
-    onProgress?.('Разбор файла GEDCOM...');
+    if (file.size > SECURITY_LIMITS.MAX_GEDCOM_BYTES) {
+      throw new Error('Файл GEDCOM слишком большой (максимум 25 МБ).');
+    }
+    onProgress?.('Разбор и проверка файла GEDCOM...');
     const text = await file.text();
     return importGedcomText(text);
   }
 
   if (name.endsWith('.json')) {
-    onProgress?.('Чтение JSON структуры...');
-    const raw = await file.text();
-    const data = JSON.parse(raw) as ExportedTreePayload;
-    if (!Array.isArray(data.people) || !Array.isArray(data.unions)) {
-      throw new Error('Некорректный формат JSON-файла древа.');
+    if (file.size > SECURITY_LIMITS.MAX_JSON_BYTES) {
+      throw new Error('JSON-файл слишком большой (максимум 30 МБ).');
     }
-    await restorePayloadToDb(data, []);
-    return { peopleCount: data.people.length, mediaCount: 0 };
+    onProgress?.('Проверка структуры JSON...');
+    const raw = await file.text();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error('Повреждённый JSON-файл.');
+    }
+    const validated = validateImportedPayload(parsed);
+    await restorePayloadToDb(validated, [], []);
+    return { peopleCount: validated.people.length, mediaCount: 0 };
   }
 
   if (name.endsWith('.zip')) {
-    onProgress?.('Распаковка полного архива ZIP...');
+    if (file.size > SECURITY_LIMITS.MAX_ZIP_COMPRESSED_BYTES) {
+      throw new Error('ZIP-архив превышает максимальный размер 150 МБ.');
+    }
+    onProgress?.('Проверка и распаковка ZIP-архива...');
     const buf = new Uint8Array(await file.arrayBuffer());
-    const entries = unzipSync(buf);
+
+    let totalUncompressed = 0;
+    let fileCount = 0;
+    const entries = unzipSync(buf, {
+      filter: (info) => {
+        fileCount++;
+        if (fileCount > SECURITY_LIMITS.MAX_MEDIA_FILES + 20) {
+          throw new Error('В архиве слишком много файлов.');
+        }
+        if (info.originalSize > SECURITY_LIMITS.MAX_SINGLE_FILE_BYTES) {
+          throw new Error(`Файл «${info.name}» в архиве превышает лимит 50 МБ.`);
+        }
+        totalUncompressed += info.originalSize;
+        if (totalUncompressed > SECURITY_LIMITS.MAX_ZIP_UNCOMPRESSED_BYTES) {
+          throw new Error('Превышен безопасный лимит распакованного размера архива (250 МБ).');
+        }
+        return info.name === 'tree.json' || isSafeArchivePath(info.name);
+      },
+    });
+
     const treeBytes = entries['tree.json'];
     if (!treeBytes) {
       throw new Error('Внутри ZIP-архива не найден файл tree.json.');
     }
-    const data = JSON.parse(strFromU8(treeBytes)) as ExportedTreePayload;
-    const restoredMedia: MediaItem[] = [];
 
-    const manifest = data.mediaManifest ?? [];
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(strFromU8(treeBytes));
+    } catch {
+      throw new Error('Файл tree.json внутри архива повреждён.');
+    }
+    const validated = validateImportedPayload(parsed);
+
+    const restoredMeta: MediaItem[] = [];
+    const restoredBlobs: MediaBlobRecord[] = [];
+    const manifest = validated.mediaManifest;
+
     for (let i = 0; i < manifest.length; i++) {
       const m = manifest[i];
       onProgress?.(`Восстановление файла ${i + 1} из ${manifest.length}...`);
-      if (m.archivePath && entries[m.archivePath]) {
-        const { archivePath: _ap, ...metaOnly } = m;
-        restoredMedia.push({
-          ...metaOnly,
-          blob: bytesToBlob(entries[m.archivePath], m.mimeType || 'application/octet-stream'),
-        });
-      }
+      if (!m.archivePath || !isSafeArchivePath(m.archivePath)) continue;
+      const bytes = entries[m.archivePath];
+      if (!bytes) continue;
+
+      const safeMime = sanitizeMimeType(m.mimeType, m.kind);
+      const blob = bytesToBlob(bytes, safeMime);
+      const thumbBlob =
+        m.kind === 'photo' || isSafePreviewImageMime(safeMime)
+          ? await generateThumbnailBlob(blob, 144)
+          : undefined;
+
+      const { archivePath: _ap, ...metaOnly } = m;
+      restoredMeta.push({
+        ...metaOnly,
+        mimeType: safeMime,
+        size: blob.size,
+        hasThumb: Boolean(thumbBlob),
+      });
+      restoredBlobs.push({ id: m.id, blob, thumbBlob });
     }
 
-    await restorePayloadToDb(data, restoredMedia);
+    await restorePayloadToDb(validated, restoredMeta, restoredBlobs);
     onProgress?.('');
-    return { peopleCount: data.people.length, mediaCount: restoredMedia.length };
+    return { peopleCount: validated.people.length, mediaCount: restoredMeta.length };
   }
 
   throw new Error('Поддерживаются файлы .json, .zip (полный архив) и .ged (GEDCOM).');
@@ -203,30 +265,38 @@ export async function importArchiveFile(
 
 async function restorePayloadToDb(
   data: ExportedTreePayload,
-  mediaItems: MediaItem[]
+  mediaItems: MediaItem[],
+  mediaBlobs: MediaBlobRecord[]
 ): Promise<void> {
-  await db.transaction('rw', db.people, db.unions, db.events, db.media, db.meta, async () => {
-    await db.people.clear();
-    await db.unions.clear();
-    await db.events.clear();
-    await db.media.clear();
+  clearThumbCache();
+  await db.transaction(
+    'rw',
+    [db.people, db.unions, db.events, db.media, db.mediaBlobs, db.meta],
+    async () => {
+      await db.people.clear();
+      await db.unions.clear();
+      await db.events.clear();
+      await db.media.clear();
+      await db.mediaBlobs.clear();
 
-    if (data.people.length > 0) await db.people.bulkPut(data.people);
-    if (data.unions.length > 0) await db.unions.bulkPut(data.unions);
-    if (data.events && data.events.length > 0) await db.events.bulkPut(data.events);
-    if (mediaItems.length > 0) await db.media.bulkPut(mediaItems);
-    await db.meta.put({
-      id: 'main',
-      title: data.meta?.title || 'Семейное древо',
-      focalPersonId: data.meta?.focalPersonId ?? data.people[0]?.id,
-      updatedAt: Date.now(),
-    });
-  });
+      if (data.people.length > 0) await db.people.bulkPut(data.people);
+      if (data.unions.length > 0) await db.unions.bulkPut(data.unions);
+      if (data.events.length > 0) await db.events.bulkPut(data.events);
+      if (mediaItems.length > 0) await db.media.bulkPut(mediaItems);
+      if (mediaBlobs.length > 0) await db.mediaBlobs.bulkPut(mediaBlobs);
+      await db.meta.put({
+        id: 'main',
+        title: data.meta.title || 'Семейное древо',
+        focalPersonId: data.meta.focalPersonId ?? data.people[0]?.id,
+        updatedAt: Date.now(),
+      });
+    }
+  );
 }
 
 /** 4. Export GEDCOM 5.5.1 (UTF-8) */
 export async function exportGedcom(): Promise<void> {
-  const { people, unions } = await readAllState();
+  const { people, unions } = await readMetadataState();
   const lines: string[] = [
     '0 HEAD',
     '1 SOUR DREVO_ARCHIVE',
@@ -243,7 +313,11 @@ export async function exportGedcom(): Promise<void> {
   const famMap = new Map<string, string>();
   unions.forEach((u, idx) => famMap.set(u.id, `@F${idx + 1}@`));
 
-  const monthsGed = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+  const pMap = new Map(people.map((p) => [p.id, p]));
+  const monthsGed = [
+    'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
+    'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC',
+  ];
   const fmtGedDate = (d?: Person['birthDate']): string => {
     if (!d?.year) return '';
     const prefix =
@@ -296,7 +370,6 @@ export async function exportGedcom(): Promise<void> {
   for (const u of unions) {
     const fid = famMap.get(u.id)!;
     lines.push(`0 ${fid} FAM`);
-    const pMap = new Map(people.map((p) => [p.id, p]));
     for (const pid of u.partnerIds) {
       const ref = indiMap.get(pid);
       if (!ref) continue;
@@ -319,6 +392,10 @@ async function importGedcomText(
   text: string
 ): Promise<{ peopleCount: number; mediaCount: number }> {
   const lines = text.split(/\r?\n/);
+  if (lines.length > SECURITY_LIMITS.MAX_GEDCOM_LINES) {
+    throw new Error(`Слишком много строк в GEDCOM-файле (максимум ${SECURITY_LIMITS.MAX_GEDCOM_LINES}).`);
+  }
+
   const now = Date.now();
   const indiIdMap = new Map<string, string>();
   const people: Person[] = [];
@@ -359,7 +436,7 @@ async function importGedcomText(
       currentKind = null;
       subTag = '';
 
-      if (tag === 'INDI' && xref) {
+      if (tag === 'INDI' && xref && people.length < SECURITY_LIMITS.MAX_PEOPLE) {
         currentKind = 'INDI';
         currentPerson = {
           id: getOrCreatePersonId(xref),
@@ -377,7 +454,7 @@ async function importGedcomText(
           updatedAt: now,
         };
         people.push(currentPerson);
-      } else if (tag === 'FAM' && xref) {
+      } else if (tag === 'FAM' && xref && unions.length < SECURITY_LIMITS.MAX_UNIONS) {
         currentKind = 'FAM';
         currentUnion = {
           id: createId('u'),
@@ -401,11 +478,11 @@ async function importGedcomText(
           const slashMatch = val.match(/^(.*?)\s*\/(.*?)\//);
           if (slashMatch) {
             const givenParts = slashMatch[1].trim().split(/\s+/).filter(Boolean);
-            currentPerson.firstName = givenParts[0] || 'Без имени';
-            currentPerson.patronymic = givenParts.slice(1).join(' ');
-            currentPerson.lastName = slashMatch[2].trim();
+            currentPerson.firstName = (givenParts[0] || 'Без имени').slice(0, 120);
+            currentPerson.patronymic = givenParts.slice(1).join(' ').slice(0, 120);
+            currentPerson.lastName = slashMatch[2].trim().slice(0, 120);
           } else {
-            currentPerson.firstName = val || 'Без имени';
+            currentPerson.firstName = (val || 'Без имени').slice(0, 120);
           }
         } else if (tag === 'SEX') {
           const g: Gender = val === 'M' ? 'M' : val === 'F' ? 'F' : 'U';
@@ -413,21 +490,25 @@ async function importGedcomText(
         } else if (tag === 'DEAT') {
           currentPerson.isLiving = false;
         } else if (tag === 'NOTE') {
-          currentPerson.biography = val;
+          currentPerson.biography = val.slice(0, SECURITY_LIMITS.MAX_BIO_LEN);
         }
       } else if (level === 2) {
         if (subTag === 'BIRT' && tag === 'DATE') {
           const year = extractYear(val);
           if (year) currentPerson.birthDate = { qualifier: 'exact', year };
         } else if (subTag === 'BIRT' && tag === 'PLAC') {
-          currentPerson.birthPlace = val;
+          currentPerson.birthPlace = val.slice(0, SECURITY_LIMITS.MAX_PLACE_LEN);
         } else if (subTag === 'DEAT' && tag === 'DATE') {
           const year = extractYear(val);
           if (year) currentPerson.deathDate = { qualifier: 'exact', year };
         } else if (subTag === 'DEAT' && tag === 'PLAC') {
-          currentPerson.deathPlace = val;
+          currentPerson.deathPlace = val.slice(0, SECURITY_LIMITS.MAX_PLACE_LEN);
         } else if (subTag === 'NOTE' && (tag === 'CONT' || tag === 'CONC')) {
-          currentPerson.biography += (tag === 'CONT' ? '\n' : '') + val;
+          currentPerson.biography = (
+            currentPerson.biography +
+            (tag === 'CONT' ? '\n' : '') +
+            val
+          ).slice(0, SECURITY_LIMITS.MAX_BIO_LEN);
         }
       }
     } else if (currentKind === 'FAM' && currentUnion && level === 1) {
@@ -448,32 +529,29 @@ async function importGedcomText(
   }
   people[0].isRoot = true;
 
-  await restorePayloadToDb(
-    {
-      schemaVersion: 1,
-      exportedAt: new Date().toISOString(),
-      mode: 'structure',
-      meta: {
-        id: 'main',
-        title: 'Импортированное древо (GEDCOM)',
-        focalPersonId: people[0].id,
-        updatedAt: now,
-      },
-      people,
-      unions,
-      events: [],
-      mediaManifest: [],
+  const validated = validateImportedPayload({
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    mode: 'structure',
+    meta: {
+      id: 'main',
+      title: 'Импортированное древо (GEDCOM)',
+      focalPersonId: people[0].id,
+      updatedAt: now,
     },
-    []
-  );
+    people,
+    unions,
+    events: [],
+    mediaManifest: [],
+  });
 
-  return { peopleCount: people.length, mediaCount: 0 };
+  await restorePayloadToDb(validated, [], []);
+  return { peopleCount: validated.people.length, mediaCount: 0 };
 }
 
-/** 5. Export UTF-8 CSV table (compatible with Excel & LibreOffice) */
+/** 5. Export UTF-8 CSV table with formula-injection neutralization */
 export async function exportPeopleCsv(): Promise<void> {
-  const { people } = await readAllState();
-  const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+  const { people } = await readMetadataState();
   const header = [
     'Фамилия',
     'Имя',
@@ -501,38 +579,36 @@ export async function exportPeopleCsv(): Promise<void> {
       p.deathPlace,
       p.note,
     ]
-      .map(esc)
+      .map(sanitizeCsvCell)
       .join(';')
   );
-  // UTF-8 BOM + semicolon separator for Russian Excel
-  const csv = '\uFEFF' + [header.map(esc).join(';'), ...rows].join('\r\n');
-  triggerDownload(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `drevo-spisok-${dateStamp()}.csv`);
+  const csv = '\uFEFF' + [header.map(sanitizeCsvCell).join(';'), ...rows].join('\r\n');
+  triggerDownload(
+    new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+    `drevo-spisok-${dateStamp()}.csv`
+  );
 }
 
-/** 6. Export Standalone Read-Only Offline HTML Viewer */
+/** 6. Export Hardened Standalone Offline HTML Viewer (zero innerHTML / XSS-proof) */
 export async function exportOfflineHtmlViewer(layout: LayoutResult): Promise<void> {
-  const { meta, people, media } = await readAllState();
-  const mediaById = new Map(media.map((m) => [m.id, m]));
+  const { meta, people } = await readMetadataState();
 
-  // Inline thumbnails as small data URLs so the single HTML file works with zero internet
   const avatarDataUrls: Record<string, string> = {};
   for (const p of people) {
     if (!p.avatarMediaId) continue;
-    const item = mediaById.get(p.avatarMediaId);
-    if (!item) continue;
+    const blobRec = await db.mediaBlobs.get(p.avatarMediaId);
+    if (!blobRec?.blob) continue;
     try {
-      avatarDataUrls[p.id] = await blobToSmallJpegDataUrl(item.blob, 160);
+      const dataUrl = await blobToSmallJpegDataUrl(blobRec.thumbBlob ?? blobRec.blob, 160);
+      if (isSafeJpegDataUrl(dataUrl)) {
+        avatarDataUrls[p.id] = dataUrl;
+      }
     } catch {
-      // skip
+      // skip invalid image
     }
   }
 
-  const escHtml = (s: string) =>
-    s
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+  const num = (n: number) => (Number.isFinite(n) ? Number(n.toFixed(2)) : 0);
 
   const linesSvg: string[] = [];
   for (const u of layout.unions) {
@@ -543,7 +619,7 @@ export async function exportOfflineHtmlViewer(layout: LayoutResult): Promise<voi
       .map((id) => layout.cardMap.get(id))
       .filter((c): c is NonNullable<typeof c> => Boolean(c));
 
-    const stroke = u.type === 'divorced' ? '#f43f5e' : u.isLongDistance ? '#8b5cf6' : '#3b82f6';
+    const stroke = u.type === 'divorced' ? '#e11d48' : u.isLongDistance ? '#7c3aed' : '#2563eb';
     const dash = u.type === 'civil' || u.type === 'divorced' ? ' stroke-dasharray="6 4"' : '';
 
     for (const pc of partnerCards) {
@@ -560,12 +636,12 @@ export async function exportOfflineHtmlViewer(layout: LayoutResult): Promise<voi
 
       if (!u.isLongDistance && partnerCards.length === 2) {
         linesSvg.push(
-          `<line x1="${px}" y1="${py}" x2="${u.x}" y2="${u.y}" stroke="${stroke}" stroke-width="2"${dash}/>`
+          `<line x1="${num(px)}" y1="${num(py)}" x2="${num(u.x)}" y2="${num(u.y)}" stroke="${stroke}" stroke-width="2"${dash}/>`
         );
       } else {
         const cy = Math.max(py, u.y) + 20;
         linesSvg.push(
-          `<path d="M ${px} ${py} C ${px} ${cy}, ${u.x} ${cy}, ${u.x} ${u.y}" fill="none" stroke="${stroke}" stroke-width="2"${dash}/>`
+          `<path d="M ${num(px)} ${num(py)} C ${num(px)} ${num(cy)}, ${num(u.x)} ${num(cy)}, ${num(u.x)} ${num(u.y)}" fill="none" stroke="${stroke}" stroke-width="2"${dash}/>`
         );
       }
     }
@@ -574,12 +650,12 @@ export async function exportOfflineHtmlViewer(layout: LayoutResult): Promise<voi
       const minChildY = Math.min(...childCards.map((c) => c.y));
       const busY = Math.max(u.y + 18, minChildY - 34);
       linesSvg.push(
-        `<line x1="${u.x}" y1="${u.y}" x2="${u.x}" y2="${busY}" stroke="#94a3b8" stroke-width="2"/>`
+        `<line x1="${num(u.x)}" y1="${num(u.y)}" x2="${num(u.x)}" y2="${num(busY)}" stroke="#94a3b8" stroke-width="2"/>`
       );
       for (const cc of childCards) {
         const cx = cc.x + CARD_WIDTH / 2;
         linesSvg.push(
-          `<path d="M ${u.x} ${busY} L ${cx} ${busY} L ${cx} ${cc.y}" fill="none" stroke="#94a3b8" stroke-width="2"/>`
+          `<path d="M ${num(u.x)} ${num(busY)} L ${num(cx)} ${num(busY)} L ${num(cx)} ${num(cc.y)}" fill="none" stroke="#94a3b8" stroke-width="2"/>`
         );
       }
     }
@@ -589,84 +665,92 @@ export async function exportOfflineHtmlViewer(layout: LayoutResult): Promise<voi
     .map((c) => {
       const p = c.person;
       const img = avatarDataUrls[p.id];
-      const border = p.gender === 'M' ? '#60a5fa' : p.gender === 'F' ? '#fda4af' : '#cbd5e1';
-      return `<div class="card" data-id="${escHtml(p.id)}" style="left:${c.x}px;top:${c.y}px;width:${c.width}px;height:${c.height}px">
+      const border = p.gender === 'M' ? '#38bdf8' : p.gender === 'F' ? '#fda4af' : '#cbd5e1';
+      return `<div class="card" data-id="${escapeHtml(p.id)}" style="left:${num(c.x)}px;top:${num(c.y)}px;width:${num(c.width)}px;height:${num(c.height)}px">
         <div class="av" style="border-color:${border}">${
-          img ? `<img src="${img}" alt=""/>` : escHtml(getInitials(p))
+          img && isSafeJpegDataUrl(img)
+            ? `<img src="${img}" alt=""/>`
+            : escapeHtml(getInitials(p))
         }</div>
         <div class="info">
-          <div class="ln">${escHtml(p.lastName || '—')}</div>
-          <div class="fn">${escHtml([p.firstName, p.patronymic].filter(Boolean).join(' '))}</div>
-          <div class="dt">${escHtml(formatLifespan(p))}</div>
+          <div class="ln">${escapeHtml(p.lastName || '—')}</div>
+          <div class="fn">${escapeHtml([p.firstName, p.patronymic].filter(Boolean).join(' '))}</div>
+          <div class="dt">${escapeHtml(formatLifespan(p))}</div>
         </div>
       </div>`;
     })
     .join('\n');
 
-  const peopleJson = JSON.stringify(
-    people.map((p) => ({
-      id: p.id,
-      fullName: formatFullName(p),
-      birthLastName: p.birthLastName,
-      birth: formatFuzzyDate(p.birthDate),
-      birthPlace: p.birthPlace,
-      death: formatFuzzyDate(p.deathDate),
-      deathPlace: p.deathPlace,
-      note: p.note,
-      biography: p.biography,
-      avatar: avatarDataUrls[p.id] || '',
-    }))
-  ).replace(/</g, '\\u003c');
+  const peopleJson = escapeJsonForScriptTag(
+    JSON.stringify(
+      people.map((p) => ({
+        id: p.id,
+        fullName: formatFullName(p),
+        birthLastName: p.birthLastName,
+        birth: formatFuzzyDate(p.birthDate),
+        birthPlace: p.birthPlace,
+        death: formatFuzzyDate(p.deathDate),
+        deathPlace: p.deathPlace,
+        note: p.note,
+        biography: p.biography,
+        avatar: avatarDataUrls[p.id] || '',
+      }))
+    )
+  );
+
+  const boundsJson = escapeJsonForScriptTag(JSON.stringify(layout.bounds));
 
   const html = `<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>${escHtml(meta.title)} — Офлайн-версия</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;"/>
+<title>${escapeHtml(meta.title)} — Офлайн-версия</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;font-family:Inter,system-ui,-apple-system,sans-serif;background:#eef3f8;color:#0f172a;overflow:hidden;height:100vh;display:flex;flex-direction:column}
+body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#f4f6f9;color:#0f172a;overflow:hidden;height:100vh;display:flex;flex-direction:column}
 header{height:52px;background:#fff;border-bottom:1px solid #e2e8f0;padding:0 16px;display:flex;align-items:center;justify-content:space-between;font-size:14px;font-weight:700;z-index:5}
 header span{font-size:12px;font-weight:500;color:#64748b}
 #vp{flex:1;position:relative;overflow:hidden;cursor:grab}
 #world{position:absolute;left:0;top:0;transform-origin:0 0}
-.card{position:absolute;background:#fff;border:1px solid #cbd5e1;border-radius:14px;padding:10px;display:flex;align-items:center;gap:10px;box-shadow:0 2px 6px rgba(15,23,42,.06);cursor:pointer}
-.card:hover{border-color:#2563eb;box-shadow:0 4px 12px rgba(37,99,235,.15)}
-.av{width:54px;height:54px;border-radius:12px;border:2px solid #cbd5e1;overflow:hidden;display:flex;align-items:center;justify-content:center;font-weight:700;background:#f8fafc;flex-shrink:0}
+.card{position:absolute;background:#fff;border:1px solid #cbd5e1;border-radius:12px;padding:10px;display:flex;align-items:center;gap:10px;box-shadow:0 1px 4px rgba(15,23,42,.06);cursor:pointer}
+.card:hover{border-color:#1d4ed8;box-shadow:0 4px 12px rgba(29,78,216,.14)}
+.av{width:52px;height:52px;border-radius:10px;border:1.5px solid #cbd5e1;overflow:hidden;display:flex;align-items:center;justify-content:center;font-weight:700;background:#f8fafc;flex-shrink:0}
 .av img{width:100%;height:100%;object-fit:cover}
 .info{min-width:0}
 .ln{font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fn{font-size:12px;color:#334155;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dt{font-size:11px;color:#64748b;margin-top:3px}
+.dt{font-size:11px;color:#64748b;margin-top:3px;font-variant-numeric:tabular-nums}
 #modal{position:fixed;right:16px;top:68px;bottom:16px;width:360px;max-width:92vw;background:#fff;border:1px solid #e2e8f0;border-radius:16px;box-shadow:0 12px 32px rgba(15,23,42,.18);padding:18px;overflow-y:auto;display:none;z-index:10}
 #modal h2{margin:0 0 8px;font-size:16px}
-#modal p{font-size:13px;line-height:1.5;color:#334155;white-space:pre-wrap}
+#modal p{font-size:13px;line-height:1.55;color:#334155;white-space:pre-wrap;margin:6px 0}
+#modal hr{border:none;border-top:1px solid #e2e8f0;margin:12px 0}
 #closeBtn{float:right;border:none;background:#f1f5f9;border-radius:8px;padding:4px 10px;cursor:pointer;font-weight:600}
 </style>
 </head>
 <body>
-<header><div>${escHtml(meta.title)}</div><span>Офлайн-версия · Колесо мыши — зум · Клик по карточке — биография</span></header>
+<header><div>${escapeHtml(meta.title)}</div><span>Офлайн-версия · Колесо мыши — зум · Клик по карточке — биография</span></header>
 <div id="vp">
   <div id="world">
     <svg width="1" height="1" style="overflow:visible;position:absolute;left:0;top:0;pointer-events:none">${linesSvg.join('')}</svg>
     ${cardsHtml}
   </div>
 </div>
-<div id="modal"><button id="closeBtn">✕</button><div id="mBody"></div></div>
+<div id="modal" role="dialog" aria-modal="true"><button id="closeBtn" aria-label="Закрыть">✕</button><div id="mBody"></div></div>
 <script>
 const PEOPLE = ${peopleJson};
-const BOUNDS = ${JSON.stringify(layout.bounds)};
+const BOUNDS = ${boundsJson};
 const vp = document.getElementById('vp');
 const world = document.getElementById('world');
 const modal = document.getElementById('modal');
 const mBody = document.getElementById('mBody');
-document.getElementById('closeBtn').onclick = () => modal.style.display = 'none';
+document.getElementById('closeBtn').onclick = () => { modal.style.display = 'none'; };
 
 let s = Math.min(1, Math.min((window.innerWidth-80)/BOUNDS.width, (window.innerHeight-120)/BOUNDS.height));
 let tx = window.innerWidth/2 - (BOUNDS.minX + BOUNDS.width/2)*s;
 let ty = (window.innerHeight-52)/2 - (BOUNDS.minY + BOUNDS.height/2)*s;
-const apply = () => world.style.transform = 'translate('+tx+'px,'+ty+'px) scale('+s+')';
+const apply = () => { world.style.transform = 'translate3d('+tx+'px,'+ty+'px,0) scale('+s+')'; };
 apply();
 
 vp.addEventListener('wheel', (e) => {
@@ -684,20 +768,43 @@ vp.addEventListener('wheel', (e) => {
 let drag = false, sx=0, sy=0, stx=0, sty=0;
 vp.onmousedown = (e) => { if(e.target.closest('.card')) return; drag=true; sx=e.clientX; sy=e.clientY; stx=tx; sty=ty; };
 window.onmousemove = (e) => { if(!drag) return; tx=stx+(e.clientX-sx); ty=sty+(e.clientY-sy); apply(); };
-window.onmouseup = () => drag = false;
+window.onmouseup = () => { drag = false; };
+
+function addRow(parent, label, value) {
+  if (!value) return;
+  const p = document.createElement('p');
+  const b = document.createElement('strong');
+  b.textContent = label + ': ';
+  p.appendChild(b);
+  p.appendChild(document.createTextNode(value));
+  parent.appendChild(p);
+}
 
 document.querySelectorAll('.card').forEach(el => {
   el.onclick = () => {
     const p = PEOPLE.find(x => x.id === el.dataset.id);
     if (!p) return;
-    mBody.innerHTML =
-      (p.avatar ? '<img src="'+p.avatar+'" style="width:84px;height:84px;border-radius:14px;object-fit:cover;margin-bottom:10px"/>' : '') +
-      '<h2>'+p.fullName+'</h2>' +
-      (p.birthLastName ? '<p><b>Фамилия при рождении:</b> '+p.birthLastName+'</p>' : '') +
-      (p.birth || p.birthPlace ? '<p><b>Рождение:</b> '+[p.birth, p.birthPlace].filter(Boolean).join(', ')+'</p>' : '') +
-      (p.death || p.deathPlace ? '<p><b>Смерть:</b> '+[p.death, p.deathPlace].filter(Boolean).join(', ')+'</p>' : '') +
-      (p.note ? '<p><b>Примечание:</b> '+p.note+'</p>' : '') +
-      (p.biography ? '<hr style="border:none;border-top:1px solid #e2e8f0"/><p>'+p.biography+'</p>' : '');
+    mBody.replaceChildren();
+    if (p.avatar && /^data:image\\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(p.avatar)) {
+      const img = document.createElement('img');
+      img.src = p.avatar;
+      img.alt = '';
+      img.style.cssText = 'width:84px;height:84px;border-radius:12px;object-fit:cover;margin-bottom:10px;display:block';
+      mBody.appendChild(img);
+    }
+    const h2 = document.createElement('h2');
+    h2.textContent = p.fullName || '';
+    mBody.appendChild(h2);
+    addRow(mBody, 'Фамилия при рождении', p.birthLastName);
+    addRow(mBody, 'Рождение', [p.birth, p.birthPlace].filter(Boolean).join(', '));
+    addRow(mBody, 'Смерть', [p.death, p.deathPlace].filter(Boolean).join(', '));
+    addRow(mBody, 'Примечание', p.note);
+    if (p.biography) {
+      mBody.appendChild(document.createElement('hr'));
+      const bio = document.createElement('p');
+      bio.textContent = p.biography;
+      mBody.appendChild(bio);
+    }
     modal.style.display = 'block';
   };
 });
@@ -721,7 +828,6 @@ export async function blobToSmallJpegDataUrl(blob: Blob, maxPx: number): Promise
       el.src = url;
     });
     const canvas = document.createElement('canvas');
-    // Center-crop square portrait for crisp circular/rounded avatars
     const side = Math.min(img.width, img.height);
     const sx = (img.width - side) / 2;
     const sy = (img.height - side) / 2;

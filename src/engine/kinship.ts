@@ -32,13 +32,13 @@ export function buildGraphIndex(people: Person[], unions: Union[]): GraphIndex {
 
     for (const pid of validPartners) {
       unionsOfPartner.get(pid)!.push(u);
+      const partnerSet = partnersOf.get(pid)!;
+      const childSet = childrenOf.get(pid)!;
       for (const other of validPartners) {
-        if (other !== pid) {
-          partnersOf.get(pid)!.add(other);
-        }
+        if (other !== pid) partnerSet.add(other);
       }
       for (const cid of validChildren) {
-        childrenOf.get(pid)!.add(cid);
+        childSet.add(cid);
         parentsOf.get(cid)!.add(pid);
       }
     }
@@ -57,8 +57,6 @@ export function buildGraphIndex(people: Person[], unions: Union[]): GraphIndex {
     unionsOfChild,
   };
 }
-
-type Step = 'U' | 'D' | 'P';
 
 function describeBloodPath(up: number, down: number, gender: Gender): string {
   const isF = gender === 'F';
@@ -90,43 +88,7 @@ function describeBloodPath(up: number, down: number, gender: Gender): string {
   return `Родственник (${up}↑ ${down}↓)`;
 }
 
-export function getKinshipLabel(
-  index: GraphIndex,
-  focalId: string | null,
-  targetId: string
-): string {
-  if (!focalId || !index.peopleMap.has(focalId) || !index.peopleMap.has(targetId)) return '';
-  if (focalId === targetId) return 'Я / Центр';
-
-  const target = index.peopleMap.get(targetId)!;
-  const visited = new Set<string>([focalId]);
-  const queue: Array<{ id: string; path: Step[] }> = [{ id: focalId, path: [] }];
-
-  while (queue.length > 0) {
-    const curr = queue.shift()!;
-    if (curr.path.length > 8) continue;
-
-    const neighbors: Array<{ id: string; step: Step }> = [];
-    for (const pid of index.parentsOf.get(curr.id) ?? []) neighbors.push({ id: pid, step: 'U' });
-    for (const cid of index.childrenOf.get(curr.id) ?? []) neighbors.push({ id: cid, step: 'D' });
-    for (const sid of index.partnersOf.get(curr.id) ?? []) neighbors.push({ id: sid, step: 'P' });
-
-    for (const n of neighbors) {
-      if (visited.has(n.id)) continue;
-      const nextPath = [...curr.path, n.step];
-      if (n.id === targetId) {
-        return interpretPath(nextPath, target.gender);
-      }
-      visited.add(n.id);
-      queue.push({ id: n.id, path: nextPath });
-    }
-  }
-
-  return '';
-}
-
-function interpretPath(path: Step[], gender: Gender): string {
-  const s = path.join('');
+function interpretPathStr(s: string, gender: Gender): string {
   const isF = gender === 'F';
   const isM = gender === 'M';
 
@@ -139,18 +101,145 @@ function interpretPath(path: Step[], gender: Gender): string {
   if (s === 'PUD') return isF ? 'Свояченица / Золовка' : isM ? 'Шурин / Деверь' : 'Брат/сестра супруга';
 
   if (/^U*D*$/.test(s)) {
-    const up = (s.match(/U/g) ?? []).length;
-    const down = (s.match(/D/g) ?? []).length;
+    let up = 0;
+    let down = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === 'U') up++;
+      else down++;
+    }
     return describeBloodPath(up, down, gender);
   }
 
   if (/^U*D*P$/.test(s)) {
-    const base = s.slice(0, -1);
-    const up = (base.match(/U/g) ?? []).length;
-    const down = (base.match(/D/g) ?? []).length;
+    let up = 0;
+    let down = 0;
+    for (let i = 0; i < s.length - 1; i++) {
+      if (s[i] === 'U') up++;
+      else down++;
+    }
     if (up === 2 && down === 1) return isF ? 'Тётя (по браку)' : isM ? 'Дядя (по браку)' : 'Партнёр родственника';
     return isF ? 'Супруга родственника' : isM ? 'Супруг родственника' : 'Свойственник';
   }
 
   return 'Родственник (свойство)';
+}
+
+/**
+ * Computes kinship labels for EVERY reachable person in a single O(V + E) BFS pass.
+ * Eliminates running N separate BFS traversals on every canvas render.
+ */
+export function computeAllKinshipLabels(
+  index: GraphIndex,
+  focalId: string | null
+): Map<string, string> {
+  const labels = new Map<string, string>();
+  if (!focalId || !index.peopleMap.has(focalId)) return labels;
+
+  labels.set(focalId, 'Центр древа');
+  const visited = new Set<string>([focalId]);
+  const queueIds: string[] = [focalId];
+  const queuePaths: string[] = [''];
+  let head = 0;
+
+  while (head < queueIds.length) {
+    const currId = queueIds[head];
+    const currPath = queuePaths[head];
+    head++;
+
+    if (currPath.length >= 8) continue;
+
+    const parents = index.parentsOf.get(currId);
+    if (parents) {
+      for (const pid of parents) {
+        if (!visited.has(pid)) {
+          visited.add(pid);
+          const nextPath = `${currPath}U`;
+          const p = index.peopleMap.get(pid);
+          if (p) labels.set(pid, interpretPathStr(nextPath, p.gender));
+          queueIds.push(pid);
+          queuePaths.push(nextPath);
+        }
+      }
+    }
+
+    const children = index.childrenOf.get(currId);
+    if (children) {
+      for (const cid of children) {
+        if (!visited.has(cid)) {
+          visited.add(cid);
+          const nextPath = `${currPath}D`;
+          const p = index.peopleMap.get(cid);
+          if (p) labels.set(cid, interpretPathStr(nextPath, p.gender));
+          queueIds.push(cid);
+          queuePaths.push(nextPath);
+        }
+      }
+    }
+
+    const partners = index.partnersOf.get(currId);
+    if (partners) {
+      for (const sid of partners) {
+        if (!visited.has(sid)) {
+          visited.add(sid);
+          const nextPath = `${currPath}P`;
+          const p = index.peopleMap.get(sid);
+          if (p) labels.set(sid, interpretPathStr(nextPath, p.gender));
+          queueIds.push(sid);
+          queuePaths.push(nextPath);
+        }
+      }
+    }
+  }
+
+  return labels;
+}
+
+export function getKinshipLabel(
+  index: GraphIndex,
+  focalId: string | null,
+  targetId: string
+): string {
+  if (!focalId || !index.peopleMap.has(focalId) || !index.peopleMap.has(targetId)) return '';
+  if (focalId === targetId) return 'Центр древа';
+
+  const target = index.peopleMap.get(targetId)!;
+  const visited = new Set<string>([focalId]);
+  const queueIds: string[] = [focalId];
+  const queuePaths: string[] = [''];
+  let head = 0;
+
+  while (head < queueIds.length) {
+    const currId = queueIds[head];
+    const currPath = queuePaths[head];
+    head++;
+
+    if (currPath.length >= 8) continue;
+
+    const tryStep = (nextId: string, step: 'U' | 'D' | 'P'): string | null => {
+      if (visited.has(nextId)) return null;
+      const nextPath = `${currPath}${step}`;
+      if (nextId === targetId) {
+        return interpretPathStr(nextPath, target.gender);
+      }
+      visited.add(nextId);
+      queueIds.push(nextId);
+      queuePaths.push(nextPath);
+      return null;
+    };
+
+    for (const pid of index.parentsOf.get(currId) ?? []) {
+      const hit = tryStep(pid, 'U');
+      if (hit) return hit;
+    }
+    for (const cid of index.childrenOf.get(currId) ?? []) {
+      const hit = tryStep(cid, 'D');
+      if (hit) return hit;
+    }
+    for (const sid of index.partnersOf.get(currId) ?? []) {
+      const hit = tryStep(sid, 'P');
+      if (hit) return hit;
+    }
+  }
+
+  return '';
 }

@@ -26,15 +26,23 @@ const BLOODLINE_OPTIONS: Array<{
 
 export function FilterPanel({ filters, counts, onChange, onClose }: FilterPanelProps) {
   return (
-    <div className="w-80 bg-white rounded-2xl shadow-xl border border-slate-200/90 p-5 space-y-5 select-none">
+    <div
+      role="region"
+      aria-label="Фильтры отображения древа"
+      className="w-80 max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-800 p-5 space-y-5 select-none"
+    >
       <div className="flex items-start justify-between">
         <div>
-          <h3 className="text-base font-bold text-slate-900">Количество поколений</h3>
-          <p className="text-xs text-slate-500 mt-0.5">от главной персоны</p>
+          <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+            Глубина поколений
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">от главной персоны</p>
         </div>
         <button
+          type="button"
           onClick={onClose}
-          className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+          aria-label="Закрыть фильтры"
+          className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
           title="Закрыть фильтры"
         >
           <X className="w-4 h-4" />
@@ -47,40 +55,59 @@ export function FilterPanel({ filters, counts, onChange, onClose }: FilterPanelP
           min={1}
           max={7}
           step={1}
+          aria-label="Количество поколений"
           value={filters.maxGenerations}
           onChange={(e) => onChange({ ...filters, maxGenerations: Number(e.target.value) })}
-          className="w-full accent-blue-600 cursor-pointer"
+          className="w-full accent-blue-700 cursor-pointer"
         />
-        <div className="flex justify-between text-xs font-medium text-slate-500 mt-1 px-0.5">
+        <div className="flex justify-between text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-1 px-0.5">
           {[1, 2, 3, 4, 5, 6].map((n) => (
-            <span key={n} className={filters.maxGenerations === n ? 'text-blue-600 font-bold' : ''}>
+            <span
+              key={n}
+              className={
+                filters.maxGenerations === n ? 'text-blue-700 dark:text-blue-400 font-bold' : ''
+              }
+            >
               {n}
             </span>
           ))}
-          <span className={filters.maxGenerations >= 7 ? 'text-blue-600 font-bold' : ''}>7+</span>
+          <span
+            className={
+              filters.maxGenerations >= 7 ? 'text-blue-700 dark:text-blue-400 font-bold' : ''
+            }
+          >
+            7+
+          </span>
         </div>
       </div>
 
-      <div className="space-y-2 border-t border-slate-100 pt-4">
+      <div className="space-y-1.5 border-t border-slate-100 dark:border-slate-800 pt-4">
         {BLOODLINE_OPTIONS.map((opt) => {
           const active = filters.bloodline === opt.key;
           return (
             <button
               key={opt.key}
+              type="button"
               onClick={() => onChange({ ...filters, bloodline: opt.key })}
-              className={`w-full text-left px-3.5 py-2.5 rounded-xl flex items-center justify-between transition ${
+              className={`w-full text-left px-3 py-2 rounded-xl flex items-center justify-between gap-2 transition-colors ${
                 active
-                  ? 'bg-blue-50 border border-blue-200 text-blue-950'
-                  : 'hover:bg-slate-50 border border-transparent text-slate-800'
+                  ? 'bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-950 dark:text-blue-100'
+                  : 'hover:bg-slate-50 dark:hover:bg-slate-800/70 border border-transparent text-slate-800 dark:text-slate-200'
               }`}
             >
               <div>
-                <div className="text-sm font-semibold leading-snug">{opt.title}</div>
-                {opt.subtitle && <div className="text-xs text-slate-500">{opt.subtitle}</div>}
+                <div className="text-xs font-semibold leading-snug">{opt.title}</div>
+                {opt.subtitle && (
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {opt.subtitle}
+                  </div>
+                )}
               </div>
               <span
-                className={`text-xs font-semibold px-2 py-0.5 rounded-md ${
-                  active ? 'bg-white text-blue-700 shadow-xs' : 'bg-slate-100 text-slate-600'
+                className={`text-xs font-mono tabular-nums font-semibold ${
+                  active
+                    ? 'text-blue-700 dark:text-blue-300'
+                    : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
                 {counts[opt.key]}
@@ -90,32 +117,34 @@ export function FilterPanel({ filters, counts, onChange, onClose }: FilterPanelP
         })}
       </div>
 
-      <div className="border-t border-slate-100 pt-4 space-y-2.5 text-sm">
+      <div className="border-t border-slate-100 dark:border-slate-800 pt-4 space-y-2.5 text-xs">
         <label className="flex items-center justify-between cursor-pointer">
-          <span className="text-slate-700 font-medium">Показывать фото</span>
+          <span className="text-slate-700 dark:text-slate-300 font-medium">Показывать портреты</span>
           <input
             type="checkbox"
             checked={filters.showPhotos}
             onChange={(e) => onChange({ ...filters, showPhotos: e.target.checked })}
-            className="w-4 h-4 accent-blue-600 rounded"
+            className="w-4 h-4 accent-blue-700 rounded"
           />
         </label>
         <label className="flex items-center justify-between cursor-pointer">
-          <span className="text-slate-700 font-medium">Годы жизни</span>
+          <span className="text-slate-700 dark:text-slate-300 font-medium">Годы жизни</span>
           <input
             type="checkbox"
             checked={filters.showDates}
             onChange={(e) => onChange({ ...filters, showDates: e.target.checked })}
-            className="w-4 h-4 accent-blue-600 rounded"
+            className="w-4 h-4 accent-blue-700 rounded"
           />
         </label>
         <label className="flex items-center justify-between cursor-pointer">
-          <span className="text-slate-700 font-medium">Значки архива (аудио/док.)</span>
+          <span className="text-slate-700 dark:text-slate-300 font-medium">
+            Счётчики архива (фото / голос / док.)
+          </span>
           <input
             type="checkbox"
             checked={filters.showMediaBadges}
             onChange={(e) => onChange({ ...filters, showMediaBadges: e.target.checked })}
-            className="w-4 h-4 accent-blue-600 rounded"
+            className="w-4 h-4 accent-blue-700 rounded"
           />
         </label>
       </div>

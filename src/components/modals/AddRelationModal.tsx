@@ -30,23 +30,29 @@ export function AddRelationModal({
 }: AddRelationModalProps) {
   const [relation, setRelation] = useState<RelationKind>(initialRelation);
   const [mode, setMode] = useState<'new' | 'existing'>('new');
+  const [formError, setFormError] = useState('');
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
 
   const peopleMap = useMemo(() => new Map(allPeople.map((p) => [p.id, p])), [allPeople]);
 
-  // Existing unions where targetPerson is a PARTNER
   const targetPartnerUnions = useMemo(
     () => allUnions.filter((u) => u.partnerIds.includes(targetPerson.id)),
     [allUnions, targetPerson.id]
   );
 
-  // Single-parent union where targetPerson has children without a 2nd partner yet
   const singleParentUnionWithKids = useMemo(
     () =>
       targetPartnerUnions.find((u) => u.partnerIds.length === 1 && u.childIds.length > 0) ?? null,
     [targetPartnerUnions]
   );
 
-  // Existing unions where targetPerson is a CHILD (i.e. target's current parents)
   const targetParentUnions = useMemo(
     () => allUnions.filter((u) => u.childIds.includes(targetPerson.id)),
     [allUnions, targetPerson.id]
@@ -62,7 +68,6 @@ export function AddRelationModal({
       .filter((p): p is Person => Boolean(p));
   }, [targetParentUnions, peopleMap]);
 
-  // Existing siblings of targetPerson (from same parent unions OR other unions of target's parents)
   const siblings = useMemo(() => {
     const sibIds = new Set<string>();
     for (const u of targetParentUnions) {
@@ -80,9 +85,6 @@ export function AddRelationModal({
     [targetParentUnions]
   );
 
-  // Determine smart default gender:
-  // If adding a parent and Father (M) already exists -> default to Mother (F)!
-  // If Mother (F) already exists -> default to Father (M)!
   const defaultGenderForRelation = (rel: RelationKind): Gender => {
     if (rel === 'parent') {
       const hasMale = currentParents.some((p) => p.gender === 'M');
@@ -97,7 +99,6 @@ export function AddRelationModal({
     return 'M';
   };
 
-  // New person form fields
   const [lastName, setLastName] = useState(
     initialRelation === 'child' || initialRelation === 'sibling' || initialRelation === 'parent'
       ? targetPerson.lastName
@@ -112,7 +113,6 @@ export function AddRelationModal({
   const [isLiving, setIsLiving] = useState(true);
   const [note, setNote] = useState('');
 
-  // Union & sibling sharing controls
   const [unionType, setUnionType] = useState<UnionType>('marriage');
   const [selectedUnionId, setSelectedUnionId] = useState<string>('');
   const [joinExistingUnionId, setJoinExistingUnionId] = useState<string>(
@@ -125,14 +125,13 @@ export function AddRelationModal({
     siblings.map((s) => s.id)
   );
 
-  // Existing person linker
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedExistingId, setSelectedExistingId] = useState<string>('');
   const [saving, setSaving] = useState(false);
 
-  // Keep smart defaults synced when switching relation tabs
   useEffect(() => {
     setGender(defaultGenderForRelation(relation));
+    setFormError('');
     if (relation === 'spouse') {
       setJoinExistingUnionId(singleParentUnionWithKids ? singleParentUnionWithKids.id : '');
     } else if (relation === 'parent') {
@@ -160,7 +159,7 @@ export function AddRelationModal({
       .filter(Boolean);
 
     if (others.length === 0 && kids.length > 0) {
-      return `Общие дети: ${kids.join(', ')} (станет вторым родителем!)`;
+      return `Общие дети: ${kids.join(', ')} (станет вторым родителем)`;
     }
     const label = others.length > 0 ? others.join(' + ') : 'Без второго партнёра';
     return `${label} (${formatUnionType(u.type)})`;
@@ -185,11 +184,31 @@ export function AddRelationModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError('');
+
+    if (mode === 'existing') {
+      if (!selectedExistingId || relation === 'sibling') {
+        setFormError('Выберите персону из списка.');
+        return;
+      }
+    } else {
+      if (!firstName.trim()) {
+        setFormError('Укажите имя персоны.');
+        return;
+      }
+      if (birthYear.trim()) {
+        const y = Number(birthYear);
+        if (!Number.isInteger(y) || y < 1000 || y > 2100) {
+          setFormError('Укажите корректный год рождения (от 1000 до 2100).');
+          return;
+        }
+      }
+    }
+
     setSaving(true);
     try {
       if (mode === 'existing') {
-        if (!selectedExistingId || relation === 'sibling') return;
-        await linkExistingPeople(targetPerson.id, selectedExistingId, relation, {
+        await linkExistingPeople(targetPerson.id, selectedExistingId, relation as 'parent' | 'spouse' | 'child', {
           unionType,
           unionId: selectedUnionId || undefined,
           addToExistingUnionId: joinExistingUnionId || undefined,
@@ -202,13 +221,13 @@ export function AddRelationModal({
           targetPerson.id,
           relation,
           {
-            firstName: firstName || 'Без имени',
+            firstName: firstName.trim(),
             lastName,
             patronymic,
             birthLastName,
             gender,
             isLiving,
-            birthYear: birthYear ? Number(birthYear) : undefined,
+            birthYear: birthYear.trim() ? Number(birthYear) : undefined,
             birthPlace,
             note,
           },
@@ -223,25 +242,48 @@ export function AddRelationModal({
         onSaved(created.id);
       }
       onClose();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Не удалось сохранить связь.');
     } finally {
       setSaving(false);
     }
   };
 
+  const inputCls =
+    'w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 dark:focus:border-blue-500';
+
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-lg w-full overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+    <div
+      className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[2px] flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="add-relation-title"
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 max-w-lg w-full overflow-hidden"
+      >
+        <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
           <div>
-            <h2 className="text-lg font-bold text-slate-900">{RELATION_TITLES[relation]}</h2>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <h2
+              id="add-relation-title"
+              className="text-base font-bold text-slate-900 dark:text-slate-100"
+            >
+              {RELATION_TITLES[relation]}
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               Для персоны:{' '}
-              <span className="font-semibold text-slate-700">{formatFullName(targetPerson)}</span>
+              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                {formatFullName(targetPerson)}
+              </span>
             </p>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+            aria-label="Закрыть окно"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
@@ -257,10 +299,10 @@ export function AddRelationModal({
                 setRelation(r);
                 if (r === 'sibling') setMode('new');
               }}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
                 relation === r
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  ? 'bg-blue-700 text-white'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
               }`}
             >
               {r === 'parent'
@@ -277,12 +319,17 @@ export function AddRelationModal({
         {/* Mode Switch */}
         {relation !== 'sibling' && (
           <div className="px-6 pt-3">
-            <div className="grid grid-cols-2 bg-slate-100 p-1 rounded-xl text-xs font-semibold">
+            <div className="grid grid-cols-2 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl text-xs font-semibold">
               <button
                 type="button"
-                onClick={() => setMode('new')}
-                className={`py-2 rounded-lg flex items-center justify-center gap-1.5 transition ${
-                  mode === 'new' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500'
+                onClick={() => {
+                  setMode('new');
+                  setFormError('');
+                }}
+                className={`py-2 rounded-lg flex items-center justify-center gap-1.5 transition-colors ${
+                  mode === 'new'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
                 <UserPlus className="w-3.5 h-3.5" />
@@ -290,9 +337,14 @@ export function AddRelationModal({
               </button>
               <button
                 type="button"
-                onClick={() => setMode('existing')}
-                className={`py-2 rounded-lg flex items-center justify-center gap-1.5 transition ${
-                  mode === 'existing' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500'
+                onClick={() => {
+                  setMode('existing');
+                  setFormError('');
+                }}
+                className={`py-2 rounded-lg flex items-center justify-center gap-1.5 transition-colors ${
+                  mode === 'existing'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
                 <HeartHandshake className="w-3.5 h-3.5" />
@@ -302,24 +354,32 @@ export function AddRelationModal({
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-4 max-h-[72vh] overflow-y-auto">
-          {/* SMART PARENT PANEL */}
+        <form onSubmit={handleSubmit} noValidate className="p-6 space-y-4 max-h-[72vh] overflow-y-auto">
+          {formError && (
+            <div
+              role="alert"
+              className="rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900 px-3.5 py-2.5 text-xs font-medium text-rose-800 dark:text-rose-200 flex items-center gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              {formError}
+            </div>
+          )}
+
           {relation === 'parent' && (
-            <div className="rounded-xl bg-blue-50/70 border border-blue-200/80 p-3.5 space-y-3">
-              {/* Quick Mother / Father preset */}
+            <div className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/80 p-3.5 space-y-3">
               {mode === 'new' && (
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                     Кто это?
-                  </label>
+                  </div>
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
                       onClick={() => setGender('F')}
-                      className={`py-2 rounded-xl text-xs font-bold border transition ${
+                      className={`py-2 rounded-xl text-xs font-semibold border transition-colors ${
                         gender === 'F'
-                          ? 'border-rose-500 bg-rose-50 text-rose-700 shadow-2xs'
-                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                          ? 'border-rose-500 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
                       }`}
                     >
                       Мать (Ж)
@@ -327,10 +387,10 @@ export function AddRelationModal({
                     <button
                       type="button"
                       onClick={() => setGender('M')}
-                      className={`py-2 rounded-xl text-xs font-bold border transition ${
+                      className={`py-2 rounded-xl text-xs font-semibold border transition-colors ${
                         gender === 'M'
-                          ? 'border-blue-500 bg-blue-100/70 text-blue-800 shadow-2xs'
-                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                          ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/50 text-blue-800 dark:text-blue-300'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
                       }`}
                     >
                       Отец (М)
@@ -339,28 +399,25 @@ export function AddRelationModal({
                 </div>
               )}
 
-              {/* Warning if already has 2+ parents */}
               {currentParents.length >= 2 && (
-                <div className="rounded-lg bg-amber-50 border border-amber-200 p-2.5 text-xs text-amber-900 flex items-start gap-2">
+                <div className="rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 p-2.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                   <div>
-                    У <b>{targetPerson.firstName}</b> уже указаны родители:{' '}
-                    <b>{currentParents.map((p) => formatShortName(p)).join(', ')}</b>. Если один из
-                    них добавлен ошибочно, удалите лишнюю связь в «Анкете и архиве → Родители».
+                    У <strong>{targetPerson.firstName}</strong> уже указаны родители:{' '}
+                    <strong>{currentParents.map((p) => formatShortName(p)).join(', ')}</strong>.
                   </div>
                 </div>
               )}
 
-              {/* Choose whether to pair with existing single parent */}
               {targetParentUnions.length > 0 && (
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Связь с текущим родителем
                   </label>
                   <select
                     value={parentUnionId}
                     onChange={(e) => setParentUnionId(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium"
+                    className={inputCls}
                   >
                     {targetParentUnions.map((u) => (
                       <option key={u.id} value={u.id}>
@@ -372,10 +429,9 @@ export function AddRelationModal({
                 </div>
               )}
 
-              {/* Shared Siblings Checkboxes */}
               {siblings.length > 0 && (
-                <div className="pt-1 border-t border-blue-200/60">
-                  <div className="text-xs font-semibold text-slate-700 mb-1.5 flex items-center gap-1.5">
+                <div className="pt-1 border-t border-slate-200 dark:border-slate-700">
+                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5 flex items-center gap-1.5">
                     <Users className="w-3.5 h-3.5 text-blue-600" />
                     Общий родитель также для братьев и сестёр:
                   </div>
@@ -385,17 +441,17 @@ export function AddRelationModal({
                       return (
                         <label
                           key={sib.id}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer border flex items-center gap-1.5 transition ${
+                          className={`px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer border flex items-center gap-1.5 transition-colors ${
                             checked
-                              ? 'bg-white border-blue-400 text-blue-900 shadow-2xs'
-                              : 'bg-slate-100/70 border-slate-200 text-slate-500'
+                              ? 'bg-white dark:bg-slate-900 border-blue-500 text-blue-900 dark:text-blue-200'
+                              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500'
                           }`}
                         >
                           <input
                             type="checkbox"
                             checked={checked}
                             onChange={() => toggleSibling(sib.id)}
-                            className="accent-blue-600"
+                            className="accent-blue-700"
                           />
                           {formatShortName(sib)}
                         </label>
@@ -407,16 +463,17 @@ export function AddRelationModal({
             </div>
           )}
 
-          {/* SMART SPOUSE PANEL */}
           {relation === 'spouse' && (
-            <div className="rounded-xl bg-blue-50/70 border border-blue-100 p-3.5 space-y-2.5">
+            <div className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/80 p-3.5 space-y-2.5">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Тип союза</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Тип союза
+                  </label>
                   <select
                     value={unionType}
                     onChange={(e) => setUnionType(e.target.value as UnionType)}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium"
+                    className={inputCls}
                   >
                     <option value="marriage">Официальный брак</option>
                     <option value="civil">Гражданский брак</option>
@@ -427,13 +484,13 @@ export function AddRelationModal({
                 </div>
                 {targetPartnerUnions.length > 0 && (
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                       Привязка к союзу / детям
                     </label>
                     <select
                       value={joinExistingUnionId}
                       onChange={(e) => setJoinExistingUnionId(e.target.value)}
-                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium"
+                      className={inputCls}
                     >
                       {targetPartnerUnions.map((u) => (
                         <option key={u.id} value={u.id}>
@@ -446,8 +503,8 @@ export function AddRelationModal({
                 )}
               </div>
               {singleParentUnionWithKids && joinExistingUnionId === singleParentUnionWithKids.id && (
-                <p className="text-[11px] text-emerald-700 font-medium">
-                  ✓ Супруг(а) автоматически станет вторым родителем для общих детей (
+                <p className="text-xs text-emerald-700 dark:text-emerald-400 font-medium">
+                  Супруг(а) автоматически станет вторым родителем для общих детей (
                   {singleParentUnionWithKids.childIds
                     .map((id) => peopleMap.get(id)?.firstName)
                     .filter(Boolean)
@@ -458,16 +515,15 @@ export function AddRelationModal({
             </div>
           )}
 
-          {/* CHILD UNION PICKER */}
           {relation === 'child' && targetPartnerUnions.length > 0 && (
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                 От какого союза / брака
               </label>
               <select
                 value={selectedUnionId}
                 onChange={(e) => setSelectedUnionId(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                className={inputCls}
               >
                 <option value="">Автоматически (или отдельный родитель)</option>
                 {targetPartnerUnions.map((u) => (
@@ -488,10 +544,10 @@ export function AddRelationModal({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Поиск персоны в древе по ФИО..."
-                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className={`${inputCls} pl-9`}
                 />
               </div>
-              <div className="max-h-52 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100">
+              <div className="max-h-52 overflow-y-auto border border-slate-200 dark:border-slate-700 rounded-xl divide-y divide-slate-100 dark:divide-slate-800">
                 {candidates.length === 0 ? (
                   <div className="p-4 text-center text-xs text-slate-400">Никого не найдено</div>
                 ) : (
@@ -500,14 +556,14 @@ export function AddRelationModal({
                       type="button"
                       key={p.id}
                       onClick={() => setSelectedExistingId(p.id)}
-                      className={`w-full text-left px-3.5 py-2.5 text-sm flex items-center justify-between transition ${
+                      className={`w-full text-left px-3.5 py-2.5 text-sm flex items-center justify-between transition-colors ${
                         selectedExistingId === p.id
-                          ? 'bg-blue-50 text-blue-900 font-semibold'
-                          : 'hover:bg-slate-50 text-slate-700'
+                          ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-900 dark:text-blue-200 font-semibold'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
                       }`}
                     >
                       <span>{formatFullName(p)}</span>
-                      <span className="text-xs text-slate-400">
+                      <span className="text-xs font-mono tabular-nums text-slate-400">
                         {p.birthDate?.year ? `р. ${p.birthDate.year}` : ''}
                       </span>
                     </button>
@@ -519,50 +575,76 @@ export function AddRelationModal({
             <div className="space-y-3">
               <div className="grid grid-cols-3 gap-2.5">
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Фамилия</label>
+                  <label
+                    htmlFor="rel-lastname"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Фамилия
+                  </label>
                   <input
+                    id="rel-lastname"
                     value={lastName}
                     onChange={(e) => setLastName(e.target.value)}
-                    placeholder="Опаиц"
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    placeholder="Соколов"
+                    className={inputCls}
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Имя *</label>
+                  <label
+                    htmlFor="rel-firstname"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Имя *
+                  </label>
                   <input
-                    required
+                    id="rel-firstname"
                     autoFocus
                     value={firstName}
-                    onChange={(e) => setFirstName(e.target.value)}
+                    onChange={(e) => {
+                      setFirstName(e.target.value);
+                      if (formError) setFormError('');
+                    }}
                     placeholder="Имя"
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    className={inputCls}
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Отчество</label>
+                  <label
+                    htmlFor="rel-patronymic"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Отчество
+                  </label>
                   <input
+                    id="rel-patronymic"
                     value={patronymic}
                     onChange={(e) => setPatronymic(e.target.value)}
                     placeholder="Отчество"
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    className={inputCls}
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                  <label
+                    htmlFor="rel-birth-lastname"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
                     Фамилия при рождении
                   </label>
                   <input
+                    id="rel-birth-lastname"
                     value={birthLastName}
                     onChange={(e) => setBirthLastName(e.target.value)}
                     placeholder="Девичья фамилия"
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    className={inputCls}
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Пол</label>
+                  <div className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    Пол
+                  </div>
                   <div className="grid grid-cols-3 gap-1">
                     {(
                       [
@@ -575,10 +657,10 @@ export function AddRelationModal({
                         type="button"
                         key={g}
                         onClick={() => setGender(g)}
-                        className={`py-2 rounded-xl text-xs font-semibold border transition ${
+                        className={`py-2 rounded-xl text-xs font-semibold border transition-colors ${
                           gender === g
-                            ? 'border-blue-500 bg-blue-50 text-blue-700'
-                            : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                            ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                         }`}
                       >
                         {label}
@@ -590,32 +672,50 @@ export function AddRelationModal({
 
               <div className="grid grid-cols-3 gap-2.5">
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Год рождения</label>
+                  <label
+                    htmlFor="rel-year"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Год рождения
+                  </label>
                   <input
+                    id="rel-year"
                     type="number"
-                    min={1500}
+                    min={1000}
                     max={2100}
                     value={birthYear}
                     onChange={(e) => setBirthYear(e.target.value)}
                     placeholder="1978"
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    className={`${inputCls} font-mono tabular-nums`}
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Место рождения</label>
+                  <label
+                    htmlFor="rel-place"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Место рождения
+                  </label>
                   <input
+                    id="rel-place"
                     value={birthPlace}
                     onChange={(e) => setBirthPlace(e.target.value)}
                     placeholder="Город / село"
-                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    className={inputCls}
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Статус</label>
+                  <label
+                    htmlFor="rel-status"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Статус
+                  </label>
                   <select
+                    id="rel-status"
                     value={isLiving ? 'alive' : 'dead'}
                     onChange={(e) => setIsLiving(e.target.value === 'alive')}
-                    className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-sm"
+                    className={inputCls}
                   >
                     <option value="alive">Жив(а)</option>
                     <option value="dead">Умер(ла)</option>
@@ -624,13 +724,19 @@ export function AddRelationModal({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Примечание</label>
+                <label
+                  htmlFor="rel-note"
+                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                >
+                  Примечание
+                </label>
                 <input
+                  id="rel-note"
                   maxLength={140}
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
-                  placeholder="Например: Мама"
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  placeholder="Например: Младший брат"
+                  className={inputCls}
                 />
               </div>
             </div>
@@ -640,14 +746,14 @@ export function AddRelationModal({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100"
+              className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
             >
               Отмена
             </button>
             <button
               type="submit"
               disabled={saving || (mode === 'existing' && !selectedExistingId)}
-              className="px-5 py-2 rounded-xl text-sm font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 transition"
+              className="px-5 py-2 rounded-xl text-sm font-semibold bg-blue-700 text-white hover:bg-blue-800 disabled:opacity-40 transition-colors"
             >
               {saving ? 'Сохранение...' : mode === 'existing' ? 'Связать в древе' : 'Добавить'}
             </button>

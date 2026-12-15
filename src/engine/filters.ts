@@ -8,7 +8,7 @@ export interface FilterCounts {
   direct_with_partners: number;
 }
 
-/** Computes generation distance (signed) from focal person using BFS */
+/** Computes generation distance (signed) from focal person using O(V+E) BFS */
 export function computeGenerations(
   people: Person[],
   index: GraphIndex,
@@ -17,31 +17,35 @@ export function computeGenerations(
   const gen = new Map<string, number>();
 
   const bfsFrom = (startId: string, startGen: number) => {
-    const queue: Array<{ id: string; g: number }> = [{ id: startId, g: startGen }];
+    const qIds: string[] = [startId];
+    const qGens: number[] = [startGen];
     gen.set(startId, startGen);
+    let head = 0;
 
-    while (queue.length > 0) {
-      const { id, g } = queue.shift()!;
+    while (head < qIds.length) {
+      const id = qIds[head];
+      const g = qGens[head];
+      head++;
 
-      // Partners first (same generation)
       for (const sid of index.partnersOf.get(id) ?? []) {
         if (!gen.has(sid)) {
           gen.set(sid, g);
-          queue.push({ id: sid, g });
+          qIds.push(sid);
+          qGens.push(g);
         }
       }
-      // Parents (generation - 1)
       for (const pid of index.parentsOf.get(id) ?? []) {
         if (!gen.has(pid)) {
           gen.set(pid, g - 1);
-          queue.push({ id: pid, g: g - 1 });
+          qIds.push(pid);
+          qGens.push(g - 1);
         }
       }
-      // Children (generation + 1)
       for (const cid of index.childrenOf.get(id) ?? []) {
         if (!gen.has(cid)) {
           gen.set(cid, g + 1);
-          queue.push({ id: cid, g: g + 1 });
+          qIds.push(cid);
+          qGens.push(g + 1);
         }
       }
     }
@@ -51,7 +55,6 @@ export function computeGenerations(
     bfsFrom(focalId, 0);
   }
 
-  // Handle disconnected islands
   for (const p of people) {
     if (!gen.has(p.id)) {
       bfsFrom(p.id, 0);
@@ -63,9 +66,10 @@ export function computeGenerations(
 
 function getAncestors(index: GraphIndex, startId: string): Set<string> {
   const res = new Set<string>([startId]);
-  const q = [startId];
-  while (q.length > 0) {
-    const id = q.shift()!;
+  const q: string[] = [startId];
+  let head = 0;
+  while (head < q.length) {
+    const id = q[head++];
     for (const pid of index.parentsOf.get(id) ?? []) {
       if (!res.has(pid)) {
         res.add(pid);
@@ -78,9 +82,10 @@ function getAncestors(index: GraphIndex, startId: string): Set<string> {
 
 function getDescendants(index: GraphIndex, startId: string): Set<string> {
   const res = new Set<string>([startId]);
-  const q = [startId];
-  while (q.length > 0) {
-    const id = q.shift()!;
+  const q: string[] = [startId];
+  let head = 0;
+  while (head < q.length) {
+    const id = q[head++];
     for (const cid of index.childrenOf.get(id) ?? []) {
       if (!res.has(cid)) {
         res.add(cid);
@@ -91,18 +96,75 @@ function getDescendants(index: GraphIndex, startId: string): Set<string> {
   return res;
 }
 
+function computeBloodlineSets(
+  people: Person[],
+  index: GraphIndex,
+  effectiveFocal: string
+) {
+  const anc = getAncestors(index, effectiveFocal);
+  const desc = getDescendants(index, effectiveFocal);
+
+  const directWithPartners = new Set<string>([...anc, ...desc]);
+  for (const id of [...directWithPartners]) {
+    for (const sid of index.partnersOf.get(id) ?? []) {
+      directWithPartners.add(sid);
+    }
+  }
+
+  // Blood relatives = all descendants reachable from any ancestor of focal person
+  const bloodOnly = new Set<string>();
+  const q: string[] = [];
+  for (const a of anc) {
+    if (!bloodOnly.has(a)) {
+      bloodOnly.add(a);
+      q.push(a);
+    }
+  }
+  let head = 0;
+  while (head < q.length) {
+    const curr = q[head++];
+    for (const cid of index.childrenOf.get(curr) ?? []) {
+      if (!bloodOnly.has(cid)) {
+        bloodOnly.add(cid);
+        q.push(cid);
+      }
+    }
+  }
+
+  const bloodWithPartners = new Set<string>(bloodOnly);
+  for (const id of bloodOnly) {
+    for (const sid of index.partnersOf.get(id) ?? []) {
+      bloodWithPartners.add(sid);
+    }
+  }
+
+  const all = new Set<string>(people.map((p) => p.id));
+
+  return { all, bloodOnly, bloodWithPartners, directWithPartners };
+}
+
+function resolveEffectiveFocal(
+  people: Person[],
+  index: GraphIndex,
+  focalId: string | null
+): string | null {
+  return (
+    (focalId && index.peopleMap.has(focalId)
+      ? focalId
+      : people.find((p) => p.isRoot)?.id ?? people[0]?.id) ?? null
+  );
+}
+
 export function getVisiblePersonIds(
   people: Person[],
   unions: Union[],
   focalId: string | null,
   bloodline: BloodlineFilter,
-  maxGenerations: number
+  maxGenerations: number,
+  prebuiltIndex?: GraphIndex
 ): Set<string> {
-  const index = buildGraphIndex(people, unions);
-  const effectiveFocal =
-    (focalId && index.peopleMap.has(focalId) ? focalId : people.find((p) => p.isRoot)?.id ?? people[0]?.id) ??
-    null;
-
+  const index = prebuiltIndex ?? buildGraphIndex(people, unions);
+  const effectiveFocal = resolveEffectiveFocal(people, index, focalId);
   if (!effectiveFocal) return new Set();
 
   const gens = computeGenerations(people, index, effectiveFocal);
@@ -113,35 +175,16 @@ export function getVisiblePersonIds(
   };
 
   let baseSet: Set<string>;
-
   if (bloodline === 'all') {
     baseSet = new Set(people.map((p) => p.id));
-  } else if (bloodline === 'direct_with_partners') {
-    const anc = getAncestors(index, effectiveFocal);
-    const desc = getDescendants(index, effectiveFocal);
-    baseSet = new Set<string>([...anc, ...desc]);
-    for (const id of [...baseSet]) {
-      for (const sid of index.partnersOf.get(id) ?? []) {
-        baseSet.add(sid);
-      }
-    }
   } else {
-    // Blood relatives = all descendants of all ancestors of focal person
-    const anc = getAncestors(index, effectiveFocal);
-    const blood = new Set<string>();
-    for (const a of anc) {
-      for (const d of getDescendants(index, a)) {
-        blood.add(d);
-      }
-    }
-    baseSet = new Set(blood);
-    if (bloodline === 'blood_with_partners') {
-      for (const id of [...blood]) {
-        for (const sid of index.partnersOf.get(id) ?? []) {
-          baseSet.add(sid);
-        }
-      }
-    }
+    const sets = computeBloodlineSets(people, index, effectiveFocal);
+    baseSet =
+      bloodline === 'blood_only'
+        ? sets.bloodOnly
+        : bloodline === 'blood_with_partners'
+          ? sets.bloodWithPartners
+          : sets.directWithPartners;
   }
 
   const filtered = new Set<string>();
@@ -152,33 +195,42 @@ export function getVisiblePersonIds(
   return filtered;
 }
 
+/**
+ * Computes all 4 bloodline filter counts in ONE shared graph/BFS pass.
+ */
 export function computeFilterCounts(
   people: Person[],
   unions: Union[],
-  filters: ViewFilters
+  filters: ViewFilters,
+  prebuiltIndex?: GraphIndex
 ): FilterCounts {
+  const index = prebuiltIndex ?? buildGraphIndex(people, unions);
+  const effectiveFocal = resolveEffectiveFocal(people, index, filters.focalPersonId);
+  if (!effectiveFocal) {
+    return { all: 0, blood_with_partners: 0, blood_only: 0, direct_with_partners: 0 };
+  }
+
+  const gens = computeGenerations(people, index, effectiveFocal);
+  const sets = computeBloodlineSets(people, index, effectiveFocal);
+  const countWithin = (set: Set<string>) => {
+    if (filters.maxGenerations >= 7) return set.size;
+    let count = 0;
+    let hasFocal = false;
+    for (const id of set) {
+      if (id === effectiveFocal) {
+        hasFocal = true;
+        count++;
+      } else if (Math.abs(gens.get(id) ?? 0) <= filters.maxGenerations) {
+        count++;
+      }
+    }
+    return hasFocal ? count : count + 1;
+  };
+
   return {
-    all: getVisiblePersonIds(people, unions, filters.focalPersonId, 'all', filters.maxGenerations).size,
-    blood_with_partners: getVisiblePersonIds(
-      people,
-      unions,
-      filters.focalPersonId,
-      'blood_with_partners',
-      filters.maxGenerations
-    ).size,
-    blood_only: getVisiblePersonIds(
-      people,
-      unions,
-      filters.focalPersonId,
-      'blood_only',
-      filters.maxGenerations
-    ).size,
-    direct_with_partners: getVisiblePersonIds(
-      people,
-      unions,
-      filters.focalPersonId,
-      'direct_with_partners',
-      filters.maxGenerations
-    ).size,
+    all: countWithin(sets.all),
+    blood_with_partners: countWithin(sets.bloodWithPartners),
+    blood_only: countWithin(sets.bloodOnly),
+    direct_with_partners: countWithin(sets.directWithPartners),
   };
 }
